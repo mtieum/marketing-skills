@@ -11,6 +11,11 @@
 //    deleted from the bucket.
 // Reads BOARD_URL and BOARD_SYNC_TOKEN from <workspace>/.board.env (written by board-cloud/setup.mjs)
 // or the environment. Safe to run as often as you like.
+//
+// The upload replaces the board's whole queue, so a copy that's behind its git remote would take
+// newer items off the board (a box whose pull keeps failing did exactly that). When the workspace
+// is in a git clone with an upstream, the sync stops if the clone is behind it; --force skips the check.
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { extname, join, resolve } from 'node:path';
@@ -23,6 +28,29 @@ const fileEnv = existsSync(envFile) ? Object.fromEntries(readFileSync(envFile, '
 const URL_ = (process.env.BOARD_URL ?? fileEnv.BOARD_URL ?? '').replace(/\/$/, '');
 const TOKEN = process.env.BOARD_SYNC_TOKEN ?? fileEnv.BOARD_SYNC_TOKEN;
 if (!URL_ || !TOKEN) { console.error(`No hosted board for ${ws}: run board-cloud/setup.mjs first (it writes ${envFile}).`); process.exit(1); }
+
+/** Commits on the upstream that this clone hasn't got (0 when it isn't a clone, has no upstream or can't fetch). */
+function behindUpstream(dir) {
+  const git = (...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 60_000 }).trim();
+  try {
+    git('rev-parse', '--abbrev-ref', '@{u}');
+  } catch {
+    return 0;
+  }
+  try {
+    git('fetch', '-q');
+  } catch {
+    console.log('warning: git fetch failed, so the clone may be behind; syncing anyway');
+  }
+  return Number(git('rev-list', '--count', 'HEAD..@{u}')) || 0;
+}
+if (!args.includes('--force')) {
+  const behind = behindUpstream(ws);
+  if (behind) {
+    console.error(`not synced: ${ws} is ${behind} commit(s) behind its git remote, and syncing it would take newer items off the board. Pull first (or --force).`);
+    process.exit(2);
+  }
+}
 
 const api = async (method, path, body, headers = {}) => {
   const r = await fetch(`${URL_}${path}`, { method, body, headers: { authorization: `Bearer ${TOKEN}`, ...headers } });
